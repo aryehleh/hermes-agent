@@ -7983,6 +7983,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Otherwise control/session commands like /new or /help get silently
         # consumed as update answers instead of being dispatched normally.
         _quick_key = self._session_key_for_source(source)
+
+        # Fast path: "turn on AC" / "turn off AC" without using the LLM.
+        try:
+            from gateway.ac_command import handle_ac_command, parse_ac_natural_language
+            _ac_desired_state = parse_ac_natural_language(event.text or "")
+        except Exception:
+            _ac_desired_state = None
+        if _ac_desired_state in {"on", "off"}:
+            return await handle_ac_command(event, desired_state=_ac_desired_state)
+
         _update_prompts = getattr(self, "_update_prompt_pending", {})
         if _update_prompts.get(_quick_key):
             raw = (event.text or "").strip()
@@ -8358,6 +8368,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # name, so this branch handles both commands.
             if _cmd_def_inner and _cmd_def_inner.name == "background":
                 return await self._handle_background_command(event)
+
+            # Custom fast commands must work even while an agent is running.
+            if _cmd_def_inner and _cmd_def_inner.name == "stream":
+                from gateway.streaming_command import handle_stream_command
+                return await handle_stream_command(event)
+
+            if _cmd_def_inner and _cmd_def_inner.name == "watch":
+                from gateway.watch_command import handle_watch_command
+                return await handle_watch_command(event)
+
+            if _cmd_def_inner and _cmd_def_inner.name == "light":
+                from gateway.light_command import handle_light_command
+                return await handle_light_command(event)
+
+            if _cmd_def_inner and _cmd_def_inner.name == "ac":
+                from gateway.ac_command import handle_ac_command
+                return await handle_ac_command(event)
 
             # /kanban must bypass the guard. It writes to a profile-agnostic
             # DB (kanban.db), not to the running agent's state. In fact
@@ -8838,6 +8865,22 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         if canonical == "reload-skills":
             return await self._handle_reload_skills_command(event)
+
+        if canonical == "stream":
+            from gateway.streaming_command import handle_stream_command
+            return await handle_stream_command(event)
+
+        if canonical == "watch":
+            from gateway.watch_command import handle_watch_command
+            return await handle_watch_command(event)
+
+        if canonical == "light":
+            from gateway.light_command import handle_light_command
+            return await handle_light_command(event)
+
+        if canonical == "ac":
+            from gateway.ac_command import handle_ac_command
+            return await handle_ac_command(event)
 
         if canonical == "bundles":
             return await self._handle_bundles_command(event)

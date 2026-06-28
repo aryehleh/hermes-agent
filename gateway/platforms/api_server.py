@@ -1287,7 +1287,126 @@ class APIServerAdapter(BasePlatformAdapter):
                 "session_fork": {"method": "POST", "path": "/api/sessions/{session_id}/fork"},
                 "session_chat": {"method": "POST", "path": "/api/sessions/{session_id}/chat"},
                 "session_chat_stream": {"method": "POST", "path": "/api/sessions/{session_id}/chat/stream"},
+                "streaming_status": {"method": "GET", "path": "/api/streaming/status"},
+                "control_hub_card": {"method": "GET", "path": "/api/control-hub/midnight-control-hub-card.js"},
+                "streaming_search": {"method": "POST", "path": "/api/streaming/search"},
+                "streaming_intent": {"method": "GET", "path": "/api/streaming/intent/{intent_id}"},
+                "streaming_select": {"method": "POST", "path": "/api/streaming/select"},
+                "watch_readiness": {"method": "GET", "path": "/api/watch/readiness"},
+                "watch_prepare": {"method": "POST", "path": "/api/watch/prepare"},
             },
+        })
+
+    async def _handle_control_hub_card(self, request: "web.Request") -> "web.Response":
+        """Serve the Control Hub card artifact for HA Lovelace resources."""
+        from pathlib import Path
+
+        artifact = Path(__file__).resolve().parents[2] / "docs" / "artifacts" / "midnight-control-hub-card.streaming-search.js"
+        if not artifact.exists():
+            return web.Response(status=404, text="Control Hub card artifact not found")
+        return web.Response(
+            text=artifact.read_text(encoding="utf-8"),
+            content_type="application/javascript",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def _handle_streaming_status(self, request: "web.Request") -> "web.Response":
+        """GET /api/streaming/status — deterministic streaming subsystem readiness."""
+        from tools.streaming_search_tool import resolve_secret
+        tmdb_ready = bool(resolve_secret(
+            ["TMDB_API_KEY", "TMDB_TOKEN", "THEMOVIEDB_API_KEY", "THE_MOVIE_DB_API_KEY"],
+            ["TMDB_API_KEY", "TMDB_TOKEN", "THEMOVIEDB_API_KEY", "THE_MOVIE_DB_API_KEY"],
+        ))
+        rapid_ready = bool(resolve_secret(
+            ["RAPIDAPI_KEY", "STREAMING_API_KEY", "RAPID_API_KEY"],
+            ["RAPIDAPI_KEY", "STREAMING_API_KEY", "RAPID_API_KEY"],
+        ))
+        return web.json_response({
+            "ok": tmdb_ready,
+            "ready": tmdb_ready,
+            "configured": tmdb_ready,
+            "providers": {
+                "tmdb": {"configured": tmdb_ready, "ready": tmdb_ready},
+                "rapidapi": {"configured": rapid_ready, "ready": rapid_ready, "required_for_v1": False},
+            },
+            "subscribed_provider_keys": ["netflix", "max", "hulu", "prime", "disney", "apple_tv", "bbc_iplayer", "cellcom_tv"],
+            "search_cache": {"enabled": True, "ttl_seconds": 900},
+            "blocked_by": [] if tmdb_ready else ["tmdb_key_missing"],
+        })
+
+    async def _handle_streaming_search(self, request: "web.Request") -> "web.Response":
+        """POST /api/streaming/search — shared sanitized search payload."""
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, Exception):
+            return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+        from gateway.streaming_payload import build_streaming_search_payload
+        try:
+            payload = build_streaming_search_payload(
+                str(body.get("query") or ""),
+                tmdb_id=body.get("tmdb_id"),
+                media_type=body.get("media_type"),
+                start=int(body.get("start") or 0),
+                limit=int(body.get("limit") or 5),
+                include_all_options=bool(body.get("include_all_options") or False),
+            )
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            logger.warning("[%s] streaming search failed: %s", self.name, exc)
+            return web.json_response({"ok": False, "error": str(exc)}, status=502)
+        return web.json_response(payload)
+
+    async def _handle_streaming_intent(self, request: "web.Request") -> "web.Response":
+        """GET /api/streaming/intent/{intent_id}."""
+        from gateway.streaming_intents import get_intent
+        intent = get_intent(request.match_info.get("intent_id", ""))
+        if not intent:
+            return web.json_response({"ok": False, "error": "streaming_intent_not_found_or_expired"}, status=404)
+        return web.json_response({"ok": True, **intent})
+
+    async def _handle_streaming_select(self, request: "web.Request") -> "web.Response":
+        """POST /api/streaming/select — validate option_id and return watch intent."""
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, Exception):
+            return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+        from gateway.streaming_intents import select_option
+        try:
+            return web.json_response({"ok": True, "watch_intent": select_option(str(body.get("intent_id") or ""), str(body.get("option_id") or ""))})
+        except ValueError as exc:
+            status = 404 if "not_found" in str(exc) or "expired" in str(exc) else 400
+            return web.json_response({"ok": False, "error": str(exc)}, status=status)
+
+    async def _handle_watch_readiness(self, request: "web.Request") -> "web.Response":
+        """GET /api/watch/readiness — current decoupled stage readiness."""
+        from gateway.streaming_intents import build_readiness
+        return web.json_response({"ok": True, "ready_for_full_watch": False, "stages": build_readiness()})
+
+    async def _handle_watch_prepare(self, request: "web.Request") -> "web.Response":
+        """POST /api/watch/prepare — dry-run selected watch orchestration."""
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, Exception):
+            return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+        from gateway.streaming_intents import select_option
+        try:
+            watch_intent = select_option(str(body.get("intent_id") or ""), str(body.get("option_id") or ""))
+        except ValueError as exc:
+            status = 404 if "not_found" in str(exc) or "expired" in str(exc) else 400
+            return web.json_response({"ok": False, "error": str(exc)}, status=status)
+        selection = watch_intent.get("selection") or {}
+        return web.json_response({
+            "ok": True,
+            "dry_run": True,
+            "requested_dry_run": bool(body.get("dry_run", True)),
+            "watch_intent": watch_intent,
+            "would_execute": [
+                "validate_selection",
+                f"switch_vpn_to_{selection.get('country_proton') or selection.get('country_name') or selection.get('country_code')}",
+                f"launch_app_{selection.get('provider_key') or selection.get('provider')}",
+            ],
+            "blocked_by": ["vpn_adapter_not_implemented", "hard_quit_adapter_not_verified", "live_watch_execution_not_enabled"],
         })
 
     async def _handle_skills(self, request: "web.Request") -> "web.Response":
@@ -4441,6 +4560,13 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_get("/v1/health", self._handle_health)
             self._app.router.add_get("/v1/models", self._handle_models)
             self._app.router.add_get("/v1/capabilities", self._handle_capabilities)
+            self._app.router.add_get("/api/control-hub/midnight-control-hub-card.js", self._handle_control_hub_card)
+            self._app.router.add_get("/api/streaming/status", self._handle_streaming_status)
+            self._app.router.add_post("/api/streaming/search", self._handle_streaming_search)
+            self._app.router.add_get("/api/streaming/intent/{intent_id}", self._handle_streaming_intent)
+            self._app.router.add_post("/api/streaming/select", self._handle_streaming_select)
+            self._app.router.add_get("/api/watch/readiness", self._handle_watch_readiness)
+            self._app.router.add_post("/api/watch/prepare", self._handle_watch_prepare)
             self._app.router.add_get("/v1/skills", self._handle_skills)
             self._app.router.add_get("/v1/toolsets", self._handle_toolsets)
             # Session/client control surface (thin wrappers over SessionDB + _run_agent)

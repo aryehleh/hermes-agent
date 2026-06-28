@@ -2247,6 +2247,10 @@ class BasePlatformAdapter(ABC):
         # Chats where typing indicator is paused (e.g. during approval waits).
         # _keep_typing skips send_typing when the chat_id is in this set.
         self._typing_paused: set = set()
+        # Status/update messages are keyed separately from normal replies so
+        # gateways can edit one live progress bubble instead of appending one
+        # message per lifecycle event.
+        self._status_message_ids: Dict[tuple[str, str], str] = {}
 
     @property
     def message_len_fn(self) -> Callable[[str], int]:
@@ -2781,6 +2785,53 @@ class BasePlatformAdapter(ABC):
         consumer) and leave it ``False`` on intermediate edits.
         """
         return SendResult(success=False, error="Not supported")
+
+    async def send_or_update_status(
+        self,
+        chat_id: str,
+        status_key: str,
+        content: str,
+        *,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """Send a status message, or update the previous one with the same key."""
+        key = (str(chat_id), str(status_key))
+        cached_id = self._status_message_ids.get(key)
+        edit_supported = type(self).edit_message is not BasePlatformAdapter.edit_message
+
+        if cached_id is not None:
+            if not edit_supported:
+                return SendResult(success=True, message_id=cached_id)
+
+            kwargs: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "message_id": cached_id,
+                "content": content,
+                "finalize": True,
+            }
+            if metadata:
+                try:
+                    params = inspect.signature(self.edit_message).parameters
+                    if "metadata" in params or any(
+                        param.kind is inspect.Parameter.VAR_KEYWORD
+                        for param in params.values()
+                    ):
+                        kwargs["metadata"] = metadata
+                except (TypeError, ValueError):
+                    pass
+
+            result = await self.edit_message(**kwargs)
+            if result.success:
+                if result.message_id:
+                    self._status_message_ids[key] = str(result.message_id)
+                return result
+
+            self._status_message_ids.pop(key, None)
+
+        result = await self.send(chat_id, content, metadata=metadata)
+        if result.success and result.message_id:
+            self._status_message_ids[key] = str(result.message_id)
+        return result
 
     async def delete_message(
         self,

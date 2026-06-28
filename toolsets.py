@@ -66,6 +66,8 @@ _HERMES_CORE_TOOLS = [
     "cronjob",
     # Home Assistant smart home control (gated on HASS_TOKEN via check_fn)
     "ha_list_entities", "ha_get_state", "ha_list_services", "ha_call_service",
+    # Hermes-first streaming availability (TMDb/Doppler; HA is execution layer only)
+    "streaming_search",
     # Kanban multi-agent coordination — only in schema when the agent is
     # spawned as a kanban worker (HERMES_KANBAN_TASK env set) or the current
     # profile explicitly enables the kanban toolset. Gated via check_fn in
@@ -250,9 +252,15 @@ TOOLSETS = {
     # Tools are injected via MemoryManager, not the toolset system.
 
     "homeassistant": {
-        "description": "Home Assistant smart home control and monitoring",
+        "description": "Home Assistant smart home control tools",
         "tools": ["ha_list_entities", "ha_get_state", "ha_list_services", "ha_call_service"],
         "includes": []
+    },
+
+    "streaming": {
+        "description": "Hermes-first movie/TV streaming availability via TMDb/Doppler for chat platforms",
+        "tools": ["streaming_search"],
+        "includes": [],
     },
 
     "kanban": {
