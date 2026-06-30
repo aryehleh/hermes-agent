@@ -13,7 +13,7 @@ from tools.credential_files import clear_credential_files
 
 
 class TestPerJobToolsetMcpMerge:
-    """A per-job enabled_toolsets allowlist must not silently drop MCP servers."""
+    """Per-job enabled_toolsets must not acquire unrequested MCP servers."""
 
     CFG = {
         "mcp_servers": {
@@ -28,10 +28,22 @@ class TestPerJobToolsetMcpMerge:
     def _enabled_names(self):
         return {"finnhub", "playwright", "string_enabled"}
 
-    def test_native_only_list_gets_all_enabled_mcp_servers(self):
+    def test_native_only_list_stays_native_only(self):
         result = _merge_mcp_into_per_job_toolsets(["web", "terminal"], self.CFG)
-        assert result[:2] == ["web", "terminal"]
-        assert set(result) == {"web", "terminal"} | self._enabled_names()
+        assert result == ["web", "terminal"]
+        assert not (set(result) & self._enabled_names())
+
+    def test_terminal_only_school_digest_does_not_get_heygen(self):
+        cfg = {
+            "mcp_servers": {
+                "heygen": {"enabled": True},
+                "percy-memory": {"enabled": True},
+            }
+        }
+        result = _merge_mcp_into_per_job_toolsets(["terminal"], cfg)
+        assert result == ["terminal"]
+        assert "heygen" not in result
+        assert "percy-memory" not in result
 
     def test_disabled_servers_are_not_added(self):
         result = _merge_mcp_into_per_job_toolsets(["web"], self.CFG)
@@ -52,14 +64,19 @@ class TestPerJobToolsetMcpMerge:
         result = _merge_mcp_into_per_job_toolsets(["web"], {})
         assert result == ["web"]
 
+    def test_disabled_mcp_server_name_is_not_preserved(self):
+        result = _merge_mcp_into_per_job_toolsets(["web", "disabled_one"], self.CFG)
+        assert result == ["web"]
+
     def test_no_duplicate_when_listed_name_also_globally_enabled(self):
         result = _merge_mcp_into_per_job_toolsets(["finnhub", "finnhub"], self.CFG)
         assert result.count("finnhub") == 2  # input dups preserved, none added
 
-    def test_resolver_uses_merge_for_per_job_lists(self):
+    def test_resolver_uses_native_only_per_job_lists(self):
         job = {"enabled_toolsets": ["web", "terminal"]}
         result = _resolve_cron_enabled_toolsets(job, self.CFG)
-        assert set(result) == {"web", "terminal"} | self._enabled_names()
+        assert result == ["web", "terminal"]
+        assert not (set(result) & self._enabled_names())
 
     def test_resolver_empty_per_job_falls_through_to_platform(self):
         # No per-job list -> must delegate to _get_platform_tools (the platform
@@ -1219,7 +1236,8 @@ class TestRunJobSessionPersistence:
         }
         fake_db, patches = self._make_run_job_patches(tmp_path)
         with patches[0], patches[1], patches[2], patches[3], patches[4], \
-             patch("run_agent.AIAgent") as mock_agent_cls:
+             patch("run_agent.AIAgent") as mock_agent_cls, \
+             patch("tools.mcp_tool.discover_mcp_tools") as discover_mock:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
@@ -1227,6 +1245,39 @@ class TestRunJobSessionPersistence:
 
         kwargs = mock_agent_cls.call_args.kwargs
         assert kwargs["enabled_toolsets"] == ["web", "terminal", "file"]
+        discover_mock.assert_not_called()
+
+    def test_run_job_terminal_only_does_not_start_heygen_discovery(self, tmp_path):
+        (tmp_path / "config.yaml").write_text(
+            "model:\n"
+            "  default: test-model\n"
+            "mcp_servers:\n"
+            "  heygen:\n"
+            "    enabled: true\n"
+            "  percy-memory:\n"
+            "    enabled: true\n",
+            encoding="utf-8",
+        )
+        job = {
+            "id": "school-digest-like",
+            "name": "school digest",
+            "prompt": "hello",
+            "enabled_toolsets": ["terminal"],
+        }
+        fake_db, patches = self._make_run_job_patches(tmp_path)
+        with patches[0], patches[1], patches[2], patches[3], patches[4], \
+             patch("run_agent.AIAgent") as mock_agent_cls, \
+             patch("tools.mcp_tool.discover_mcp_tools") as discover_mock, \
+             patch("tools.mcp_tool.register_mcp_servers") as register_mock:
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.return_value = {"final_response": "ok"}
+            mock_agent_cls.return_value = mock_agent
+            run_job(job)
+
+        kwargs = mock_agent_cls.call_args.kwargs
+        assert kwargs["enabled_toolsets"] == ["terminal"]
+        discover_mock.assert_not_called()
+        register_mock.assert_not_called()
 
     def test_run_job_disabled_toolsets_layer_user_config_on_baseline(self, tmp_path):
         """agent.disabled_toolsets must be honoured in cron — issue #25752.

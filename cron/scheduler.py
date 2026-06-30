@@ -136,44 +136,66 @@ def _resolve_cron_disabled_toolsets(cfg: dict) -> list[str]:
 
 
 def _merge_mcp_into_per_job_toolsets(per_job: list[str], cfg: dict) -> list[str]:
-    """Layer enabled MCP servers onto a per-job ``enabled_toolsets`` allowlist.
+    """Keep a per-job ``enabled_toolsets`` list as an explicit allowlist.
 
-    A per-job list scopes the *native* toolsets, but on its own it silently
-    drops every MCP server: ``discover_mcp_tools()`` registers the tools into
-    the global registry, yet ``get_tool_definitions(enabled_toolsets=...)``
-    only keeps toolsets named in the list. The agent then rejects every
-    ``mcp_*`` call with "Unknown tool". This restores parity with
-    ``_get_platform_tools`` MCP semantics:
+    Cron jobs often use a narrow native-only allowlist such as
+    ``["terminal"]`` for script-backed digests. Those jobs must not inherit
+    every globally enabled MCP server (especially OAuth-backed servers) just
+    because the user has MCP configured for interactive sessions.
 
-      * ``no_mcp`` sentinel present  -> no MCP servers (sentinel stripped)
-      * one or more MCP server names already listed -> treat as an allowlist,
-        add nothing further (the user named exactly the servers they want)
-      * otherwise -> union in every globally-enabled MCP server
+    Semantics for a per-job list:
+
+      * ``no_mcp`` sentinel present -> no MCP servers (sentinel stripped)
+      * enabled MCP server names already listed -> preserve exactly those names
+      * disabled MCP server names listed -> strip them
+      * no MCP names listed -> add no MCP servers
     """
-    result = [t for t in per_job if t != "no_mcp"]
-    if "no_mcp" in per_job:
-        return result
-    # lazy import: avoid heavy hermes_cli import at cron module load (matches
-    # _resolve_cron_enabled_toolsets' fallback) and share one MCP-membership
-    # computation with the gateway/CLI platform resolver.
     from hermes_cli.tools_config import enabled_mcp_server_names
+
+    cfg = cfg or {}
+    configured_mcp = (cfg.get("mcp_servers") or {}) if isinstance(cfg, dict) else {}
+    all_mcp_names = {str(name) for name in configured_mcp} if isinstance(configured_mcp, dict) else set()
     enabled_mcp = enabled_mcp_server_names(cfg)
-    if set(result) & enabled_mcp:
-        return result
-    for name in sorted(enabled_mcp):
-        if name not in result:
-            result.append(name)
+
+    result: list[str] = []
+    for raw_name in per_job:
+        name = str(raw_name)
+        if name == "no_mcp":
+            continue
+        if name in all_mcp_names and name not in enabled_mcp:
+            continue
+        result.append(name)
     return result
 
+
+def _select_mcp_servers_for_toolsets(enabled_toolsets: list[str] | None, cfg: dict) -> dict:
+    """Return configured MCP server configs explicitly requested by toolset name."""
+    if not enabled_toolsets:
+        return {}
+    cfg = cfg or {}
+    servers = cfg.get("mcp_servers") or {}
+    if not isinstance(servers, dict):
+        return {}
+    from hermes_cli.tools_config import enabled_mcp_server_names
+
+    requested = set(map(str, enabled_toolsets))
+    enabled_mcp = enabled_mcp_server_names(cfg)
+    return {
+        str(name): server_cfg
+        for name, server_cfg in servers.items()
+        if str(name) in requested
+        and str(name) in enabled_mcp
+        and isinstance(server_cfg, dict)
+    }
 
 def _resolve_cron_enabled_toolsets(job: dict, cfg: dict) -> list[str] | None:
     """Resolve the toolset list for a cron job.
 
     Precedence:
     1. Per-job ``enabled_toolsets`` (set via ``cronjob`` tool on create/update).
-       Keeps the agent's job-scoped toolset override intact — #6130. Enabled
-       MCP servers are layered on per ``_merge_mcp_into_per_job_toolsets`` so a
-       native-toolset allowlist does not silently strip MCP tools.
+       Keeps the agent's job-scoped toolset override intact — #6130. Per-job
+       lists are explicit allowlists: native-only jobs stay native-only, and
+       only named enabled MCP servers are preserved.
     2. Per-platform ``hermes tools`` config for the ``cron`` platform.
        Mirrors gateway behavior (``_get_platform_tools(cfg, platform_key)``)
        so users can gate cron toolsets globally without recreating every job.
@@ -2452,21 +2474,23 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             except Exception as e:
                 logger.debug("Job '%s': failed to load credential pool for %s: %s", job_id, runtime_provider, e)
 
-        # Initialize MCP servers so configured mcp_servers are available to
-        # the agent's tool registry before AIAgent is constructed. Without
-        # this, cron jobs never saw any MCP tools — only the gateway / CLI
-        # paths called discover_mcp_tools() at startup. Idempotent: subsequent
-        # ticks short-circuit on already-connected servers inside
-        # register_mcp_servers(). Non-fatal on failure: a broken MCP server
-        # shouldn't kill an otherwise-working cron job. See #4219.
+        enabled_toolsets = _resolve_cron_enabled_toolsets(job, _cfg)
+
+        # Initialize only MCP servers explicitly present in the resolved cron
+        # toolset list.  Calling discover_mcp_tools() here connects every
+        # globally configured server and can emit unrelated OAuth prompts during
+        # native-only runs such as terminal school digests.
         try:
-            from tools.mcp_tool import discover_mcp_tools
-            _mcp_tools = discover_mcp_tools()
-            if _mcp_tools:
-                logger.info(
-                    "Job '%s': %d MCP tool(s) available",
-                    job_id, len(_mcp_tools),
-                )
+            _selected_mcp_servers = _select_mcp_servers_for_toolsets(enabled_toolsets, _cfg)
+            if _selected_mcp_servers:
+                from tools.mcp_tool import register_mcp_servers
+
+                _mcp_tools = register_mcp_servers(_selected_mcp_servers)
+                if _mcp_tools:
+                    logger.info(
+                        "Job '%s': %d MCP tool(s) available",
+                        job_id, len(_mcp_tools),
+                    )
         except Exception as _mcp_exc:
             logger.warning(
                 "Job '%s': MCP initialization failed (non-fatal): %s",
@@ -2491,7 +2515,7 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             providers_order=pr.get("order"),
             provider_sort=pr.get("sort"),
             openrouter_min_coding_score=(_cfg.get("openrouter") or {}).get("min_coding_score"),
-            enabled_toolsets=_resolve_cron_enabled_toolsets(job, _cfg),
+            enabled_toolsets=enabled_toolsets,
             disabled_toolsets=_resolve_cron_disabled_toolsets(_cfg),
             quiet_mode=True,
             # Cron jobs should always inherit the user's SOUL.md identity from
