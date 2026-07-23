@@ -73,6 +73,7 @@ def test_persist_user_message_override_keeps_clean_content_and_timestamp_metadat
     agent._persist_user_message_idx = 0
     agent._persist_user_message_override = "[Example User] Clean content"
     agent._persist_user_message_timestamp = _epoch(2026, 4, 28, 13, 40, 53)
+    agent._persist_user_message_id = "wa-immutable-123"
     messages = [
         {
             "role": "user",
@@ -87,6 +88,7 @@ def test_persist_user_message_override_keeps_clean_content_and_timestamp_metadat
             "role": "user",
             "content": "[Example User] Clean content",
             "timestamp": _epoch(2026, 4, 28, 13, 40, 53),
+            "platform_message_id": "wa-immutable-123",
         }
     ]
 

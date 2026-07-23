@@ -6849,6 +6849,7 @@ class TestPersistUserMessageOverride:
         agent._last_flushed_db_idx = 0
         agent._persist_user_message_idx = 0
         agent._persist_user_message_override = "Hello there"
+        agent._persist_user_message_id = "wa-immutable-123"
         messages = [
             {
                 "role": "user",
@@ -6865,6 +6866,7 @@ class TestPersistUserMessageOverride:
         assert messages[0]["content"] == "Hello there"
         first_db_write = agent._session_db.append_message.call_args_list[0].kwargs
         assert first_db_write["content"] == "Hello there"
+        assert first_db_write["platform_message_id"] == "wa-immutable-123"
 
 
 class TestReasoningReplayForStrictProviders:
